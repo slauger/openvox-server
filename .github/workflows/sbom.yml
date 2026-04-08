@@ -1,0 +1,140 @@
+---
+name: SBOM Generation
+
+on:
+  push:
+    tags:
+      - '*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sbom:
+    name: Generate SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - name: checkout repo
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      # -- Java/Clojure SBOM via lein pom + syft --
+      - name: setup java
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install leiningen
+        uses: DeLaGuardo/setup-clojure@13.5
+        with:
+          lein: latest
+
+      - name: Generate pom.xml from project.clj
+        run: lein pom
+
+      - name: Generate Java/Clojure SBOM with Syft
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: sbom-java.cdx.json
+          upload-artifact: false
+
+      # -- Ruby SBOMs via cyclonedx-ruby --
+      - name: setup ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.2'
+
+      - name: Install cyclonedx-ruby
+        run: gem install cyclonedx-ruby
+
+      - name: Generate Ruby SBOM for root project
+        run: |
+          bundle lock
+          cyclonedx-ruby -p . -f json
+          mv bom.json sbom-ruby-root.cdx.json
+
+      - name: Generate Ruby SBOMs for submodules
+        run: |
+          for dir in ruby/puppet ruby/facter ruby/hiera ruby/resource_api; do
+            if [ -f "$dir/Gemfile" ]; then
+              echo "Processing $dir"
+              cd "$dir"
+              bundle lock || echo "::warning::bundle lock failed for $dir"
+              if [ -f Gemfile.lock ]; then
+                cyclonedx-ruby -p . -f json
+                mv bom.json "$GITHUB_WORKSPACE/sbom-${dir//\//-}.cdx.json"
+              fi
+              cd "$GITHUB_WORKSPACE"
+            fi
+          done
+
+      # -- Vendored gems SBOM --
+      - name: Generate SBOM for vendored gems
+        run: |
+          # Create a temporary Gemfile with pinned vendored gems
+          tmpdir=$(mktemp -d)
+          echo "source 'https://rubygems.org'" > "$tmpdir/Gemfile"
+          for file in resources/ext/build-scripts/jruby-gem-list.txt \
+                      resources/ext/build-scripts/jruby-stdlib-gem-list.txt \
+                      resources/ext/build-scripts/mri-gem-list-no-dependencies.txt; do
+            while IFS=' ' read -r name version; do
+              [ -z "$name" ] && continue
+              echo "gem '$name', '$version'" >> "$tmpdir/Gemfile"
+            done < "$file"
+          done
+          cd "$tmpdir"
+          bundle lock || echo "::warning::bundle lock failed for vendored gems"
+          if [ -f Gemfile.lock ]; then
+            cyclonedx-ruby -p . -f json
+            mv bom.json "$GITHUB_WORKSPACE/sbom-vendored-gems.cdx.json"
+          fi
+
+      # -- Merge all SBOMs --
+      - name: Install CycloneDX CLI
+        run: |
+          curl -sSfL https://github.com/CycloneDX/cyclonedx-cli/releases/latest/download/cyclonedx-linux-x64 -o /usr/local/bin/cyclonedx
+          chmod +x /usr/local/bin/cyclonedx
+
+      - name: Merge SBOMs
+        run: |
+          input_files=""
+          for f in sbom-*.cdx.json; do
+            [ -f "$f" ] && input_files="$input_files --input-files $f"
+          done
+          # shellcheck disable=SC2086
+          cyclonedx merge \
+            $input_files \
+            --output-file sbom.cdx.json \
+            --output-format json \
+            --hierarchical \
+            --name openvox-server \
+            --version "$(grep 'defproject' project.clj | head -1 | awk '{print $3}' | tr -d '"')" \
+            --group org.openvoxproject
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@v7
+        with:
+          name: sbom.cdx.json
+          path: sbom.cdx.json
+
+      # -- CVE scan --
+      - name: Scan SBOM for vulnerabilities
+        uses: anchore/scan-action@v6
+        id: grype-scan
+        with:
+          sbom: sbom.cdx.json
+          fail-build: false
+          output-format: table
+
+      - name: Upload Grype scan results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: grype-scan-results
+          path: results.sarif
+          if-no-files-found: ignore
