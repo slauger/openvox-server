@@ -429,9 +429,16 @@
         (when-not (ca/csr-exists? settings subject)
           (conflict (i18n/tru "Cannot sign certificate for host {0} without a certificate request" subject)))
 
-        ;; And the CSR must be valid.
-        (when-let [error-message (ca/validate-csr settings subject)]
-          (conflict error-message))))))
+        ;; Validate the CSR, but skip extension validation when the client
+        ;; already holds a pp_cli_auth certificate -- admins are allowed to
+        ;; sign admin certs.
+        (let [client-cert (get-in context [:request :ssl-client-cert])
+              client-has-cli-auth (and client-cert
+                                       (some #(= ca/cli-auth-oid (:oid %))
+                                             (utils/get-extensions client-cert)))]
+          (when-not client-has-cli-auth
+            (when-let [error-message (ca/validate-csr settings subject)]
+              (conflict error-message))))))))
 
   :delete!
   (fn [_context]
